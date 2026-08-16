@@ -1,0 +1,6 @@
+server/venv/
+server/.env
+server/.env.example
+__pycache__/
+*.pyc
+.DS_Store
