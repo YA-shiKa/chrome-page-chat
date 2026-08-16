@@ -3,9 +3,12 @@ services:
     name: page-chat-backend
     runtime: python
     plan: free
+    rootDir: server
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
     envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
       - key: LLM_PROVIDER
         value: groq
       - key: GROQ_API_KEY
