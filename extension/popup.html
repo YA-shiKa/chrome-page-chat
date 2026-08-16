@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>Page Chat</title>
+<link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="app-header">
+      <div class="title-block">
+        <div class="dot"></div>
+        <h1>Page Chat</h1>
+      </div>
+      <button id="reload-btn" title="Reload page context">↻</button>
+    </header>
+
+    <div id="page-info" class="page-info">
+      <span id="page-title">Loading current page…</span>
+      <span id="page-url"></span>
+    </div>
+
+    <div id="status" class="status hidden"></div>
+
+    <div id="messages" class="messages">
+      <div class="empty-state" id="empty-state">
+        Ask me anything about this page — summarize it, pull out key facts,
+        or dig into details.
+      </div>
+    </div>
+
+    <form id="chat-form" class="chat-form">
+      <textarea
+        id="chat-input"
+        placeholder="Ask about this page..."
+        rows="1"
+      ></textarea>
+      <button id="send-btn" type="submit">Send</button>
+    </form>
+
+    <footer class="app-footer">
+      <span id="server-status">Server: checking…</span>
+      <button id="settings-btn" title="Server settings">⚙</button>
+    </footer>
+
+    <div id="settings-panel" class="settings-panel hidden">
+      <label for="server-url">Backend server URL</label>
+      <input id="server-url" type="text" placeholder="http://localhost:8000" />
+      <button id="save-settings-btn">Save</button>
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
