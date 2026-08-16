@@ -2,9 +2,9 @@
 Page Chat backend.
 
 Loads the content of whatever webpage the Chrome extension's active tab is
-pointing at (via LangChain's WebBaseLoader), splits it into chunks, embeds
-those chunks locally with a free sentence-transformers model, and stores
-them in a per-URL FAISS vector index. Each chat message retrieves only the
+pointing at (via LangChain's WebBaseLoader), splits it into chunks, and
+indexes those chunks with BM25 (lightweight keyword-based retrieval — no
+ML model, no torch, minimal memory). Each chat message retrieves only the
 most relevant chunks for that question (RAG) instead of stuffing the whole
 page into the prompt, then answers using an LLM.
 
@@ -13,6 +13,7 @@ Run:
 """
 
 import os
+import re
 import time
 import logging
 from typing import List, Optional
@@ -23,8 +24,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from langchain_community.document_loaders import WebBaseLoader
-from langchain_community.vectorstores import FAISS
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from rank_bm25 import BM25Okapi
 
 load_dotenv()
 
@@ -38,7 +39,6 @@ CACHE_TTL_SECONDS = int(os.getenv("PAGE_CACHE_TTL_SECONDS", "600"))
 CHUNK_SIZE = int(os.getenv("CHUNK_SIZE", "1000"))
 CHUNK_OVERLAP = int(os.getenv("CHUNK_OVERLAP", "150"))
 RETRIEVAL_K = int(os.getenv("RETRIEVAL_K", "6"))
-EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
 
 app = FastAPI(title="Page Chat API")
 
@@ -112,34 +112,21 @@ def get_llm():
 
 
 # --------------------------------------------------------------------------
-# Embeddings setup (local, free, no API key — runs on CPU)
+# Tokenizing (for BM25 — lightweight, no ML model, no torch)
 # --------------------------------------------------------------------------
 
-_embeddings = None
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
-def get_embeddings():
-    """Local sentence-transformers embedding model, shared across requests.
-
-    Runs entirely on-device (downloads the model from Hugging Face the first
-    time it's used, then caches it locally). No API key, no per-call cost —
-    this is what lets the whole pipeline stay free even though it's doing
-    real vector retrieval.
-    """
-    global _embeddings
-    if _embeddings is None:
-        from langchain_huggingface import HuggingFaceEmbeddings
-
-        logger.info("Loading local embedding model: %s", EMBEDDING_MODEL)
-        _embeddings = HuggingFaceEmbeddings(model_name=EMBEDDING_MODEL)
-    return _embeddings
+def tokenize(text: str) -> List[str]:
+    return _TOKEN_RE.findall(text.lower())
 
 
 # --------------------------------------------------------------------------
-# Page content cache (chunked + embedded into a per-URL FAISS index)
+# Page content cache (chunked + indexed with BM25 per URL)
 # --------------------------------------------------------------------------
 
-# url -> {"vectorstore": FAISS, "title": str, "chunks": int, "loaded_at": float}
+# url -> {"bm25": BM25Okapi, "chunks": [str, ...], "title": str, "loaded_at": float}
 _page_cache: dict[str, dict] = {}
 
 _text_splitter = RecursiveCharacterTextSplitter(
@@ -150,9 +137,10 @@ _text_splitter = RecursiveCharacterTextSplitter(
 
 
 def build_page_index(url: str) -> dict:
-    """Fetch a page (via WebBaseLoader), split it into chunks, and embed the
-    chunks into a FAISS vector index so questions can retrieve just the
-    relevant parts instead of stuffing the whole page into the prompt."""
+    """Fetch a page (via WebBaseLoader), split it into chunks, and build a
+    BM25 keyword-retrieval index over the chunks so questions can pull just
+    the relevant parts instead of stuffing the whole page into the prompt.
+    BM25 needs no embedding model — light on memory, ideal for small hosts."""
     cached = _page_cache.get(url)
     if cached and (time.time() - cached["loaded_at"] < CACHE_TTL_SECONDS):
         return cached
@@ -188,17 +176,19 @@ def build_page_index(url: str) -> dict:
 
     title = docs[0].metadata.get("title") or url
 
-    chunks = _text_splitter.split_documents(docs)
+    split_docs = _text_splitter.split_documents(docs)
+    chunks = [d.page_content for d in split_docs if d.page_content.strip()]
     if not chunks:
         raise HTTPException(status_code=502, detail="Page text could not be chunked")
 
-    logger.info("Embedding %d chunks for %s", len(chunks), url)
-    vectorstore = FAISS.from_documents(chunks, get_embeddings())
+    logger.info("Indexing %d chunks with BM25 for %s", len(chunks), url)
+    tokenized_chunks = [tokenize(c) for c in chunks]
+    bm25 = BM25Okapi(tokenized_chunks)
 
     entry = {
-        "vectorstore": vectorstore,
+        "bm25": bm25,
+        "chunks": chunks,
         "title": title,
-        "chunks": len(chunks),
         "loaded_at": time.time(),
     }
     _page_cache[url] = entry
@@ -206,29 +196,24 @@ def build_page_index(url: str) -> dict:
 
 
 def retrieve_context(index: dict, question: str, k: int = RETRIEVAL_K) -> str:
-    """Pull the most relevant chunks for this question, always including the
-    page's opening chunk too so broad questions ("what is this page about")
-    still have general context even if similarity search skips the intro."""
-    vectorstore = index["vectorstore"]
+    """Pull the most relevant chunks for this question via BM25, always
+    including the page's opening chunk too so broad questions ("what is
+    this page about") still have general context."""
+    chunks = index["chunks"]
+    bm25 = index["bm25"]
 
-    results = vectorstore.similarity_search(question, k=k)
+    scores = bm25.get_scores(tokenize(question))
+    ranked_indices = sorted(range(len(chunks)), key=lambda i: scores[i], reverse=True)
+    top_indices = ranked_indices[:k]
 
     # Always include chunk 0 (the top of the page) for general framing.
-    try:
-        intro = vectorstore.similarity_search(" ", k=1)
-    except Exception:
-        intro = []
+    ordered_indices = []
+    for i in [0] + top_indices:
+        if i not in ordered_indices:
+            ordered_indices.append(i)
 
-    seen = set()
-    ordered_chunks = []
-    for doc in intro + results:
-        key = doc.page_content[:80]
-        if key in seen:
-            continue
-        seen.add(key)
-        ordered_chunks.append(doc.page_content)
-
-    return "\n\n---\n\n".join(ordered_chunks)
+    selected = [chunks[i] for i in ordered_indices if i < len(chunks)]
+    return "\n\n---\n\n".join(selected)
 
 
 # --------------------------------------------------------------------------

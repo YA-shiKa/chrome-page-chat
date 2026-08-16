@@ -23,5 +23,3 @@ services:
         value: 150
       - key: RETRIEVAL_K
         value: 6
-      - key: EMBEDDING_MODEL
-        value: sentence-transformers/all-MiniLM-L6-v2
